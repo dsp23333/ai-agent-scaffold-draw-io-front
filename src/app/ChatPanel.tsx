@@ -1,6 +1,8 @@
 'use client';
 
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { createSession, chat } from '@/api/agent';
+import { getCookie } from '@/utils/cookie';
 
 interface Message {
   id: string;
@@ -9,22 +11,21 @@ interface Message {
   timestamp: number;
 }
 
-const INITIAL_MESSAGE: Message = {
-  id: 'welcome',
-  role: 'agent',
-  content: '你好！我是 AI 智能助手，有什么可以帮你的？',
-  timestamp: Date.now(),
-};
+interface ChatPanelProps {
+  onDiagramXml?: (xml: string) => void;
+}
 
 function formatTime(ts: number) {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 
-export default function ChatPanel() {
+export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
   const [collapsed, setCollapsed] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([INITIAL_MESSAGE]);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [initDone, setInitDone] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
   const scrollToBottom = useCallback(() => {
@@ -43,9 +44,38 @@ export default function ChatPanel() {
     }
   }, [collapsed, scrollToBottom]);
 
-  const handleSend = useCallback(() => {
+  useEffect(() => {
+    const userId = getCookie('userId');
+    const agentId = getCookie('agentId');
+    if (!userId || !agentId) return;
+
+    createSession(agentId, userId)
+      .then((res) => {
+        if (res.code === '0000' && res.data) {
+          setSessionId(res.data.sessionId);
+          setInitDone(true);
+          setMessages([
+            {
+              id: 'welcome',
+              role: 'agent',
+              content: '会话已创建，请问有什么可以帮助你的？',
+              timestamp: Date.now(),
+            },
+          ]);
+        }
+      })
+      .catch(() => {
+        setInitDone(true);
+      });
+  }, []);
+
+  const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text || sending) return;
+    if (!text || sending || !sessionId) return;
+
+    const agentId = getCookie('agentId');
+    const userId = getCookie('userId');
+    if (!agentId || !userId) return;
 
     const userMsg: Message = {
       id: `u-${Date.now()}`,
@@ -58,17 +88,62 @@ export default function ChatPanel() {
     setInput('');
     setSending(true);
 
-    setTimeout(() => {
-      const agentMsg: Message = {
-        id: `a-${Date.now()}`,
-        role: 'agent',
-        content: `已收到您的消息：「${text}」。这是智能体的模拟回复。`,
-        timestamp: Date.now(),
-      };
-      setMessages((prev) => [...prev, agentMsg]);
+    try {
+      const res = await chat(agentId, userId, text, sessionId);
+      if (res.code === '0000' && res.data) {
+        const agentMsg: Message = {
+          id: `a-${Date.now()}`,
+          role: 'agent',
+          content: res.data.content,
+          timestamp: Date.now(),
+        };
+        setMessages((prev) => [...prev, agentMsg]);
+
+        if (onDiagramXml && res.data.content.includes('<mxfile')) {
+          const raw = res.data.content;
+          const start = raw.indexOf('<mxfile');
+          const end = raw.lastIndexOf('</mxfile>');
+          if (start !== -1 && end !== -1) {
+            let xml = raw.slice(start, end + '</mxfile>'.length).trim();
+
+            const fenceStart = xml.indexOf('```');
+            if (fenceStart !== -1) {
+              xml = xml.slice(fenceStart + 3);
+              const nl = xml.indexOf('\n');
+              if (nl !== -1) xml = xml.slice(nl + 1);
+              const fenceEnd = xml.lastIndexOf('```');
+              if (fenceEnd !== -1) xml = xml.slice(0, fenceEnd);
+              xml = xml.trim();
+            }
+
+            onDiagramXml(xml);
+          }
+        }
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: 'agent',
+            content: `请求失败：${res.info}`,
+            timestamp: Date.now(),
+          },
+        ]);
+      }
+    } catch {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: 'agent',
+          content: '网络异常，请稍后重试',
+          timestamp: Date.now(),
+        },
+      ]);
+    } finally {
       setSending(false);
-    }, 1000);
-  }, [input, sending]);
+    }
+  }, [input, sending, sessionId, onDiagramXml]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -79,6 +154,8 @@ export default function ChatPanel() {
     },
     [handleSend],
   );
+
+  const agentName = getCookie('agentName') || 'AI 助手';
 
   return (
     <>
@@ -116,7 +193,7 @@ export default function ChatPanel() {
             </div>
             <div>
               <div className="text-sm font-semibold text-zinc-800 dark:text-zinc-100">
-                AI 助手
+                {agentName}
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
@@ -137,6 +214,16 @@ export default function ChatPanel() {
 
         <div ref={listRef} className="flex-1 overflow-y-auto px-4 py-4">
           <div className="space-y-5">
+            {!initDone && (
+              <div className="flex justify-center py-8">
+                <div className="flex items-center gap-1">
+                  <span className="h-2 w-2 animate-bounce rounded-full bg-zinc-300 dark:bg-zinc-500" />
+                  <span className="h-2 w-2 animate-bounce rounded-full bg-zinc-300 [animation-delay:0.15s] dark:bg-zinc-500" />
+                  <span className="h-2 w-2 animate-bounce rounded-full bg-zinc-300 [animation-delay:0.3s] dark:bg-zinc-500" />
+                </div>
+              </div>
+            )}
+
             {messages.map((msg) => (
               <div
                 key={msg.id}
@@ -159,7 +246,7 @@ export default function ChatPanel() {
                   }`}
                 >
                   <div
-                    className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                    className={`rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
                       msg.role === 'user'
                         ? 'rounded-tr-md bg-indigo-500 text-white shadow-sm shadow-indigo-500/15'
                         : 'rounded-tl-md bg-white text-zinc-700 shadow-sm ring-1 ring-zinc-200/60 dark:bg-zinc-800 dark:text-zinc-200 dark:ring-zinc-700/60'
@@ -198,13 +285,13 @@ export default function ChatPanel() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="输入消息，按 Enter 发送..."
-              disabled={sending}
+              placeholder={sessionId ? '输入消息，按 Enter 发送...' : '正在连接...'}
+              disabled={sending || !sessionId}
               className="min-w-0 flex-1 rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-sm outline-none transition-all placeholder:text-zinc-300 focus:border-indigo-300 focus:bg-white focus:ring-2 focus:ring-indigo-500/10 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:placeholder:text-zinc-500 dark:focus:border-indigo-500/50 dark:focus:bg-zinc-800 dark:focus:ring-indigo-500/10"
             />
             <button
               onClick={handleSend}
-              disabled={!input.trim() || sending}
+              disabled={!input.trim() || sending || !sessionId}
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500 text-white shadow-sm shadow-indigo-500/25 transition-all hover:bg-indigo-600 hover:shadow-indigo-500/30 active:scale-95 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none dark:disabled:bg-zinc-700 dark:disabled:text-zinc-500"
             >
               <svg className="h-4 w-4 -translate-x-px translate-y-px" fill="none" stroke="currentColor" viewBox="0 0 24 24">
