@@ -1,8 +1,9 @@
 'use client';
 
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useCallback, forwardRef, useImperativeHandle } from 'react';
 import { createSession, chat } from '@/api/agent';
 import { getCookie } from '@/utils/cookie';
+import type { BookmarkMessage } from '@/types/bookmark';
 
 interface Message {
   id: string;
@@ -11,22 +12,71 @@ interface Message {
   timestamp: number;
 }
 
+interface BookmarkSaveData {
+  title: string;
+  messages: BookmarkMessage[];
+  diagramXml: string;
+}
+
 interface ChatPanelProps {
   onDiagramXml?: (xml: string) => void;
+  onBookmarkSave?: (data: BookmarkSaveData) => void;
 }
+
+export interface ChatPanelRef {
+  loadBookmark: (msgs: BookmarkMessage[]) => void;
+  reset: () => void;
+}
+
+const DEFAULT_PROMPTS = [
+  '绘制H5端登录流程图',
+  '绘制电商购物流程图',
+  '绘制用户注册流程图',
+  '绘制订单支付流程图',
+];
 
 function formatTime(ts: number) {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 
-export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
+function toBookmarkMessages(msgs: Message[]): BookmarkMessage[] {
+  return msgs.map((m) => ({ id: m.id, role: m.role, content: m.content, timestamp: m.timestamp }));
+}
+
+const MIN_TEXTAREA_ROWS = 1;
+const MAX_TEXTAREA_ROWS = 5;
+
+const ChatPanel = forwardRef<ChatPanelRef, ChatPanelProps>(function ChatPanel(
+  { onDiagramXml, onBookmarkSave },
+  ref,
+) {
   const [collapsed, setCollapsed] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [initDone, setInitDone] = useState(false);
+  const [textareaRows, setTextareaRows] = useState(MIN_TEXTAREA_ROWS);
   const listRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const isUserMessageSent = useRef(false);
+  const messagesRef = useRef<Message[]>([]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useImperativeHandle(ref, () => ({
+    loadBookmark(msgs: BookmarkMessage[]) {
+      setMessages(msgs);
+      isUserMessageSent.current = true;
+    },
+    reset() {
+      setMessages([]);
+      setInput('');
+      isUserMessageSent.current = false;
+    },
+  }));
 
   const scrollToBottom = useCallback(() => {
     if (listRef.current) {
@@ -69,7 +119,23 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
       });
   }, []);
 
-  const handleSend = useCallback(async () => {
+  const adjustTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const lineHeight = 24;
+    const maxHeight = lineHeight * MAX_TEXTAREA_ROWS + 16;
+    const scrollHeight = el.scrollHeight;
+    const newHeight = Math.min(scrollHeight, maxHeight);
+    el.style.height = `${newHeight}px`;
+    setTextareaRows(newHeight > lineHeight + 4 ? Math.min(Math.ceil(scrollHeight / lineHeight), MAX_TEXTAREA_ROWS) : MIN_TEXTAREA_ROWS);
+  }, []);
+
+  useEffect(() => {
+    adjustTextareaHeight();
+  }, [input, adjustTextareaHeight]);
+
+  const doSend = useCallback(async () => {
     const text = input.trim();
     if (!text || sending || !sessionId) return;
 
@@ -87,6 +153,7 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setSending(true);
+    isUserMessageSent.current = true;
 
     try {
       const res = await chat(agentId, userId, text, sessionId);
@@ -99,7 +166,7 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
         };
         setMessages((prev) => [...prev, agentMsg]);
 
-        if (onDiagramXml && res.data.content.includes('<mxfile')) {
+        if (res.data.content.includes('<mxfile')) {
           const raw = res.data.content;
           const start = raw.indexOf('<mxfile');
           const end = raw.lastIndexOf('</mxfile>');
@@ -116,7 +183,17 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
               xml = xml.trim();
             }
 
-            onDiagramXml(xml);
+            onDiagramXml?.(xml);
+
+            if (onBookmarkSave) {
+              const savedMsgs = [...messagesRef.current, userMsg, agentMsg];
+              const title = text.length > 24 ? text.slice(0, 24) + '...' : text;
+              onBookmarkSave({
+                title,
+                messages: toBookmarkMessages(savedMsgs),
+                diagramXml: xml,
+              });
+            }
           }
         }
       } else {
@@ -143,17 +220,29 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
     } finally {
       setSending(false);
     }
-  }, [input, sending, sessionId, onDiagramXml]);
+  }, [input, sending, sessionId, onDiagramXml, onBookmarkSave]);
 
   const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        handleSend();
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          doSend();
+        }
       }
     },
-    [handleSend],
+    [doSend],
   );
+
+  const handlePromptClick = useCallback((prompt: string) => {
+    setInput(prompt);
+    setTimeout(() => {
+      textareaRef.current?.focus();
+      adjustTextareaHeight();
+    }, 0);
+  }, [adjustTextareaHeight]);
+
+  const showPrompts = messages.length <= 1 && !isUserMessageSent.current && initDone;
 
   const agentName = getCookie('agentName') || 'AI 助手';
 
@@ -279,18 +368,34 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
         </div>
 
         <div className="border-t border-zinc-200/80 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-center gap-2">
-            <input
-              type="text"
+          {showPrompts && (
+            <div className="mb-3 flex flex-wrap gap-2">
+              {DEFAULT_PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => handlePromptClick(prompt)}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs text-zinc-600 transition-all hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-950/30 dark:hover:text-indigo-300"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={textareaRef}
+              rows={textareaRows}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={sessionId ? '输入消息，按 Enter 发送...' : '正在连接...'}
+              placeholder={sessionId ? '输入消息，Ctrl+Enter 发送...' : '正在连接...'}
               disabled={sending || !sessionId}
-              className="min-w-0 flex-1 rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-sm outline-none transition-all placeholder:text-zinc-300 focus:border-indigo-300 focus:bg-white focus:ring-2 focus:ring-indigo-500/10 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:placeholder:text-zinc-500 dark:focus:border-indigo-500/50 dark:focus:bg-zinc-800 dark:focus:ring-indigo-500/10"
+              className="min-w-0 flex-1 resize-none rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-sm leading-6 outline-none transition-all placeholder:text-zinc-300 focus:border-indigo-300 focus:bg-white focus:ring-2 focus:ring-indigo-500/10 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:placeholder:text-zinc-500 dark:focus:border-indigo-500/50 dark:focus:bg-zinc-800 dark:focus:ring-indigo-500/10"
+              style={{ maxHeight: `${24 * MAX_TEXTAREA_ROWS + 20}px` }}
             />
             <button
-              onClick={handleSend}
+              onClick={doSend}
               disabled={!input.trim() || sending || !sessionId}
               className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500 text-white shadow-sm shadow-indigo-500/25 transition-all hover:bg-indigo-600 hover:shadow-indigo-500/30 active:scale-95 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none dark:disabled:bg-zinc-700 dark:disabled:text-zinc-500"
             >
@@ -303,4 +408,6 @@ export default function ChatPanel({ onDiagramXml }: ChatPanelProps) {
       </div>
     </>
   );
-}
+});
+
+export default ChatPanel;
